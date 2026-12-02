@@ -4,7 +4,7 @@ on:
 jobs:
   rebase:
     name: Rebase
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, ligth]
     if: >-
       github.event.issue.pull_request != '' &&
       (
