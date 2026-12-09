@@ -1,0 +1,49 @@
+name: "Dispatch infra"
+description: "Avvia trigger.yml di i40awms/infra, ma solo su push di un branch dell'allowlist; PR e altri branch buildano senza toccare infra"
+inputs:
+  secret:
+    description: "secrets.INFRA_TOKEN"
+    required: true
+  image_ref:
+    description: "<branch-leaf>_<sha> dell'immagine buildata"
+    required: true
+runs:
+  using: "composite"
+  steps:
+    - name: Branch ammesso al CD
+      id: guard
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BRANCH: ${{ github.ref_name }}
+      run: |
+        if [ "$EVENT_NAME" = push ] && bash "${{ github.action_path }}/branch-allowed.sh" "$BRANCH"; then
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "allowed=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::Nessun dispatch verso infra per ${EVENT_NAME} su '${BRANCH}'"
+        fi
+
+    - name: Infra token
+      id: infra_token
+      if: ${{ steps.guard.outputs.allowed == 'true' }}
+      uses: i40awms/actions/.github/actions/infra-token@develop
+      with:
+        secret: ${{ inputs.secret }}
+
+    # workflow_dispatch, non repository_dispatch: basta Actions write su infra,
+    # mentre repository_dispatch vorrebbe Contents write su un develop non protetto.
+    - name: Trigger INFRA
+      if: ${{ steps.guard.outputs.allowed == 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.infra_token.outputs.token }}
+        PROJECT_REF: ${{ github.repository }}
+        IMAGE_REF: ${{ inputs.image_ref }}
+        BRANCH_REF: ${{ github.ref_name }}
+      run: |
+        curl -fsS -X POST \
+          -H "Authorization: Bearer ${GH_TOKEN}" \
+          -H "Accept: application/vnd.github+json" \
+          https://api.github.com/repos/i40awms/infra/actions/workflows/trigger.yml/dispatches \
+          -d "{\"ref\":\"develop\",\"inputs\":{\"PROJECT_REF\":\"${PROJECT_REF}\",\"IMAGE_REF\":\"${IMAGE_REF}\",\"BRANCH_REF\":\"${BRANCH_REF}\"}}"
