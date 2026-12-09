@@ -62,6 +62,11 @@ on:
         required: false
         type: string
         default: ""
+      provenance:
+        description: "false + una sola platform: immagine semplice, senza attestazioni ne' index (Lambda). true: comportamento di buildx invariato."
+        required: false
+        type: boolean
+        default: true
 
       # --- Branch gating policy (centralized; opt-out via gate: false) ------
       # When `gate` is true (default):
@@ -178,6 +183,11 @@ jobs:
     outputs:
       image_name: ${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
 
+    # imagetools create con una sola sorgente la avvolge in un index (default
+    # --prefer-index=true): con provenance=false e una platform va copiata as-is.
+    env:
+      IMAGETOOLS_COPY: ${{ !inputs.provenance && inputs.platforms != '' && !contains(inputs.platforms, ',') && '--prefer-index=false' || '' }}
+
     # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
       #  moby/buildkit:local
@@ -288,6 +298,7 @@ jobs:
         if: contains(steps.local_platforms.outputs.LOCAL_PLATFORMS, 'linux/arm64') && steps.probe.outputs.arm64_exists != 'true'
         with:
           platforms: linux/arm64
+          provenance: ${{ inputs.provenance == false && 'false' || '' }}
           file: ${{ inputs.dockerfile }}
           context: ${{ inputs.context }}
           push: true
@@ -312,6 +323,7 @@ jobs:
         if: contains(steps.local_platforms.outputs.LOCAL_PLATFORMS, 'linux/amd64') && steps.probe.outputs.amd64_exists != 'true'
         with:
           platforms: linux/amd64
+          provenance: ${{ inputs.provenance == false && 'false' || '' }}
           file: ${{ inputs.dockerfile }}
           context: ${{ inputs.context }}
           push: true
@@ -348,7 +360,7 @@ jobs:
             if docker buildx imagetools inspect "$IMAGE:$ALIAS-$arch" >/dev/null 2>&1; then
               continue
             fi
-            docker buildx imagetools create --tag "$IMAGE:$ALIAS-$arch" "$IMAGE:$PRIMARY-$arch"
+            docker buildx imagetools create $IMAGETOOLS_COPY --tag "$IMAGE:$ALIAS-$arch" "$IMAGE:$PRIMARY-$arch"
           done
 
       - name: Create combined multi-platform image
@@ -361,12 +373,12 @@ jobs:
             tag="${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}-${platform##*/}"
             tags="$tags $tag"
           done
-          docker buildx imagetools create --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }} $tags
+          docker buildx imagetools create $IMAGETOOLS_COPY --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }} $tags
       
       - name: Tag and push combined image with custom tag
         if: ${{ inputs.image_tag && steps.probe.outputs.alias_manifest_exists != 'true' }}
         run: |
-          docker buildx imagetools create \
+          docker buildx imagetools create $IMAGETOOLS_COPY \
             --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ inputs.image_tag }} \
             ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
 
