@@ -1,0 +1,213 @@
+name: Build base image
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        description: "Cartella della base (contiene il Dockerfile) e prefisso del tag"
+        required: true
+        type: string
+      upstream_version:
+        description: "Versione upstream completa (es. 1.30.9). Vuota = ricavata dal tag della FROM; se data deve coincidere"
+        required: false
+        type: string
+        default: ""
+      image_name:
+        description: "Repository ECR delle basi"
+        required: false
+        type: string
+        default: base-images
+      platforms:
+        description: "Piattaforme da pubblicare"
+        required: false
+        type: string
+        default: linux/amd64,linux/arm64
+      platform:
+        description: "Architettura del runner"
+        required: false
+        type: string
+        default: ""
+      update_qemu:
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      IMG_REGISTRY:
+        required: true
+    outputs:
+      tag:
+        description: "Tag calcolato (pubblicato solo se published = true)"
+        value: ${{ jobs.build.outputs.tag }}
+      published:
+        description: "true se e' stato pubblicato un tag nuovo"
+        value: ${{ jobs.build.outputs.published }}
+      digest:
+        description: "Digest dell'index pubblicato"
+        value: ${{ jobs.build.outputs.digest }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    concurrency:
+      group: base-image-${{ inputs.image_name }}-${{ inputs.base }}
+      cancel-in-progress: false
+    runs-on: [self-hosted, linux, "${{ inputs.platform || 'arm64' }}"]
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      published: ${{ steps.decide.outputs.publish }}
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      BASE: ${{ inputs.base }}
+      IMAGE_REPO: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4.0.0
+        if: ${{ inputs.update_qemu }}
+
+      - uses: actions/checkout@v6.0.2
+
+      - uses: oras-project/setup-oras@v2.0.4
+        with:
+          version: 1.4.0
+
+      - uses: aquasecurity/setup-trivy@v0.3.1
+        with:
+          version: v0.77.0
+
+      # Il tag e' <base>-<versione upstream>-<YYYYMMDD UTC>. La FROM deve essere
+      # pinnata a digest: e' l'input che rende ripetibile la build.
+      - name: Resolve tag and inputs
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.upstream_version }}
+        run: |
+          set -euo pipefail
+          [ -f "$BASE/Dockerfile" ] || { echo "::error::$BASE/Dockerfile non esiste"; exit 1; }
+          from=$(awk 'toupper($1)=="FROM" {print $2; exit}' "$BASE/Dockerfile")
+          case "$from" in
+            *:*@sha256:*) ;;
+            *) echo "::error::la FROM di $BASE ($from) deve essere <immagine>:<tag>@sha256:<digest>"; exit 1 ;;
+          esac
+          base_name=${from%@*}
+          base_digest=${from#*@}
+          from_tag=${base_name##*:}
+          version=$(printf '%s' "$from_tag" | sed -nE 's/^([0-9]+(\.[0-9]+)*).*/\1/p')
+          [ -n "$version" ] || { echo "::error::nessuna versione nel tag upstream '$from_tag'"; exit 1; }
+          if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$version" ]; then
+            echo "::error::upstream_version=$INPUT_VERSION ma la FROM e' alla $version"; exit 1
+          fi
+          context_hash=$(cd "$BASE" && find . -type f ! -name README.md -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+          {
+            echo "tag=${BASE}-${version}-$(date -u +%Y%m%d)"
+            echo "base_name=$base_name"
+            echo "base_digest=$base_digest"
+            echo "context_hash=$context_hash"
+          } >> "$GITHUB_OUTPUT"
+
+      # Build fresca (niente cache: un layer `apk upgrade` in cache ripubblicherebbe
+      # pacchetti vecchi sotto un tag nuovo) per l'architettura del runner.
+      - name: Build candidate
+        uses: docker/build-push-action@v7.1.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          file: ./${{ inputs.base }}/Dockerfile
+          context: ${{ inputs.base }}
+          load: true
+          no-cache: true
+          pull: true
+          provenance: false
+          tags: base-candidate:${{ github.run_id }}
+
+      # Impronta = digest upstream + file della cartella + pacchetti installati nella
+      # candidata. Uguale a quella dell'ultimo tag = immagine invariata.
+      - name: Decide whether to publish
+        id: decide
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BASE_DIGEST: ${{ steps.meta.outputs.base_digest }}
+          CONTEXT_HASH: ${{ steps.meta.outputs.context_hash }}
+          CANDIDATE: base-candidate:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          packages=$(docker run --rm --entrypoint sh "$CANDIDATE" -c 'apk list -I | sort')
+          fingerprint=$(printf '%s\n%s\n%s\n' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+          last=$(oras repo tags "$IMAGE_REPO" \
+            | awk -v b="$BASE" 'index($0, b "-") == 1 && substr($0, length(b) + 2) ~ /^[0-9][0-9.]*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/ { n = split($0, a, "-"); print a[n], $0 }' \
+            | sort | tail -1 | cut -d' ' -f2)
+
+          previous=""
+          if [ -n "$last" ]; then
+            index=$(oras manifest fetch "$IMAGE_REPO:$last")
+            first=$(jq -r '[.manifests[]? | select(.platform.os != "unknown")][0].digest // empty' <<<"$index")
+            ref="$IMAGE_REPO@${first:-}"
+            [ -n "$first" ] || ref="$IMAGE_REPO:$last"
+            config=$(oras manifest fetch "$ref" | jq -r '.config.digest')
+            previous=$(oras blob fetch "$IMAGE_REPO@$config" --output - | jq -r '.config.Labels["io.awms.base-image.fingerprint"] // empty')
+          fi
+
+          if [ -n "$previous" ] && [ "$previous" = "$fingerprint" ]; then
+            echo "::notice title=Base invariata::$last ha gia' lo stesso contenuto, nessun tag nuovo"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [ "$last" = "$TAG" ]; then
+            echo "::error::$TAG e' gia' pubblicato (immutabile) con contenuto diverso: il tag nuovo si puo' pubblicare dal giorno dopo"
+            exit 1
+          else
+            echo "::notice title=Base cambiata::pubblico $TAG (precedente: ${last:-nessuno})"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Gate prima del push: i tag sono immutabili, una base con una CRITICAL
+      # sistemabile non deve uscire.
+      - name: Trivy gate
+        if: steps.decide.outputs.publish == 'true'
+        run: >-
+          trivy image --image-src docker --severity CRITICAL --ignore-unfixed
+          --exit-code 1 --no-progress base-candidate:${{ github.run_id }}
+
+      - name: Build and push
+        id: push
+        if: steps.decide.outputs.publish == 'true'
+        uses: docker/build-push-action@v7.1.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: "false"
+        with:
+          file: ./${{ inputs.base }}/Dockerfile
+          context: ${{ inputs.base }}
+          push: true
+          no-cache: true
+          pull: true
+          provenance: false
+          platforms: ${{ inputs.platforms }}
+          tags: ${{ env.IMAGE_REPO }}:${{ steps.meta.outputs.tag }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.base.name=${{ steps.meta.outputs.base_name }}
+            org.opencontainers.image.base.digest=${{ steps.meta.outputs.base_digest }}
+            io.awms.base-image.fingerprint=${{ steps.decide.outputs.fingerprint }}
+
+      # Un SBOM per ogni manifest di piattaforma, allegato come referrer OCI.
+      - name: SBOM CycloneDX attach
+        if: steps.decide.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          manifest=$(oras manifest fetch "$IMAGE_REPO@$DIGEST")
+          jq -r --arg d "$DIGEST" 'if .manifests then (.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)-\(.platform.architecture) \(.digest)") else "image \($d)" end' <<<"$manifest" \
+            | while read -r name digest; do
+                trivy image --image-src remote --no-progress --format cyclonedx \
+                  --output "sbom-$name.cdx.json" "$IMAGE_REPO@$digest"
+                oras attach --artifact-type application/vnd.cyclonedx+json \
+                  "$IMAGE_REPO@$digest" "sbom-$name.cdx.json:application/vnd.cyclonedx+json"
+              done
+          echo "Pubblicato \`$IMAGE_REPO:$TAG\` (\`$DIGEST\`)" >> "$GITHUB_STEP_SUMMARY"
