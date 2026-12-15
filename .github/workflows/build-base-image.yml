@@ -12,6 +12,11 @@ on:
         required: false
         type: string
         default: ""
+      version_command:
+        description: "Comando sh eseguito nell'immagine buildata: la prima riga e' la versione del tag (solo cifre e punti). Vuoto = ricavata dal tag della FROM"
+        required: false
+        type: string
+        default: ""
       image_name:
         description: "Repository ECR delle basi"
         required: false
@@ -55,7 +60,7 @@ jobs:
       cancel-in-progress: false
     runs-on: [self-hosted, linux, "${{ inputs.platform || 'arm64' }}"]
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
+      tag: ${{ steps.tag.outputs.tag }}
       published: ${{ steps.decide.outputs.publish }}
       digest: ${{ steps.push.outputs.digest }}
     env:
@@ -76,13 +81,10 @@ jobs:
         with:
           version: v0.77.0
 
-      # Il tag e' <base>-<versione upstream>-<YYYYMMDD UTC>. La FROM deve essere
-      # pinnata a digest: e' l'input che rende ripetibile la build.
-      - name: Resolve tag and inputs
+      # La FROM deve essere pinnata a digest: e' l'input che rende ripetibile la build.
+      - name: Resolve inputs
         id: meta
         shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.upstream_version }}
         run: |
           set -euo pipefail
           [ -f "$BASE/Dockerfile" ] || { echo "::error::$BASE/Dockerfile non esiste"; exit 1; }
@@ -92,18 +94,13 @@ jobs:
             *) echo "::error::la FROM di $BASE ($from) deve essere <immagine>:<tag>@sha256:<digest>"; exit 1 ;;
           esac
           base_name=${from%@*}
-          base_digest=${from#*@}
           from_tag=${base_name##*:}
-          version=$(printf '%s' "$from_tag" | sed -nE 's/^([0-9]+(\.[0-9]+)*).*/\1/p')
-          [ -n "$version" ] || { echo "::error::nessuna versione nel tag upstream '$from_tag'"; exit 1; }
-          if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$version" ]; then
-            echo "::error::upstream_version=$INPUT_VERSION ma la FROM e' alla $version"; exit 1
-          fi
+          from_version=$(printf '%s' "$from_tag" | sed -nE 's/^([0-9]+(\.[0-9]+)*).*/\1/p')
           context_hash=$(cd "$BASE" && find . -type f ! -name README.md -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
           {
-            echo "tag=${BASE}-${version}-$(date -u +%Y%m%d)"
             echo "base_name=$base_name"
-            echo "base_digest=$base_digest"
+            echo "base_digest=${from#*@}"
+            echo "from_version=$from_version"
             echo "context_hash=$context_hash"
           } >> "$GITHUB_OUTPUT"
 
@@ -122,19 +119,44 @@ jobs:
           provenance: false
           tags: base-candidate:${{ github.run_id }}
 
+      # Il tag e' <base>-<versione upstream>-<YYYYMMDD UTC>. La versione e' la prima
+      # riga di version_command nella candidata, altrimenti quella del tag della FROM.
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.upstream_version }}
+          VERSION_COMMAND: ${{ inputs.version_command }}
+          FROM_VERSION: ${{ steps.meta.outputs.from_version }}
+          CANDIDATE: base-candidate:${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          version=$FROM_VERSION
+          if [ -n "$VERSION_COMMAND" ]; then
+            out=$(docker run --rm --entrypoint sh "$CANDIDATE" -c "$VERSION_COMMAND")
+            version=$(printf '%s\n' "$out" | head -n 1 | tr -d '\r' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+          fi
+          printf '%s' "$version" | grep -qE '^[0-9]+(\.[0-9]+)*$' \
+            || { echo "::error::versione non valida '$version' (version_command: ${VERSION_COMMAND:-assente}): servono cifre separate da punti"; exit 1; }
+          if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$version" ]; then
+            echo "::error::upstream_version=$INPUT_VERSION ma la versione dell'immagine e' $version"; exit 1
+          fi
+          echo "tag=${BASE}-${version}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
       # Impronta = digest upstream + file della cartella + pacchetti installati nella
-      # candidata. Uguale a quella dell'ultimo tag = immagine invariata.
+      # candidata (apk o dpkg). Uguale a quella dell'ultimo tag = immagine invariata.
       - name: Decide whether to publish
         id: decide
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
           BASE_DIGEST: ${{ steps.meta.outputs.base_digest }}
           CONTEXT_HASH: ${{ steps.meta.outputs.context_hash }}
           CANDIDATE: base-candidate:${{ github.run_id }}
         run: |
           set -euo pipefail
-          packages=$(docker run --rm --entrypoint sh "$CANDIDATE" -c 'apk list -I | sort')
+          list_packages='if command -v apk >/dev/null 2>&1; then apk list -I; else dpkg-query -W -f="\${db:Status-Status} \${Package}=\${Version}\n" | sed -n "s/^installed //p"; fi | LC_ALL=C sort'
+          packages=$(docker run --rm --entrypoint sh "$CANDIDATE" -c "$list_packages")
           fingerprint=$(printf '%s\n%s\n%s\n' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
 
@@ -185,7 +207,7 @@ jobs:
           pull: true
           provenance: false
           platforms: ${{ inputs.platforms }}
-          tags: ${{ env.IMAGE_REPO }}:${{ steps.meta.outputs.tag }}
+          tags: ${{ env.IMAGE_REPO }}:${{ steps.tag.outputs.tag }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -198,7 +220,7 @@ jobs:
         if: steps.decide.outputs.publish == 'true'
         shell: bash
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
