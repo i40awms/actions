@@ -61,8 +61,8 @@ jobs:
     runs-on: [self-hosted, linux, "${{ inputs.platform || 'arm64' }}"]
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
-      published: ${{ steps.decide.outputs.publish }}
-      digest: ${{ steps.push.outputs.digest }}
+      published: ${{ steps.outcome.outputs.published }}
+      digest: ${{ steps.outcome.outputs.digest }}
     env:
       BASE: ${{ inputs.base }}
       IMAGE_REPO: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}
@@ -105,22 +105,25 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Build fresca (niente cache: un layer `apk upgrade` in cache ripubblicherebbe
-      # pacchetti vecchi sotto un tag nuovo) per l'architettura del runner.
+      # pacchetti vecchi sotto un tag nuovo), multiarch, pushata per digest SENZA tag:
+      # i tag ECR sono immutabili e un manifest senza tag lo pota la lifecycle.
       - name: Build candidate
+        id: candidate
         uses: docker/build-push-action@v7.1.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
           file: ./${{ inputs.base }}/Dockerfile
           context: ${{ inputs.base }}
-          load: true
           no-cache: true
           pull: true
           provenance: false
-          tags: base-candidate:${{ github.run_id }}
+          platforms: ${{ inputs.platforms }}
+          outputs: type=image,name=${{ env.IMAGE_REPO }},push-by-digest=true,name-canonical=true,push=true
 
       # Il tag e' <base>-<versione upstream>-<YYYYMMDD UTC>. La versione e' la prima
-      # riga di version_command nella candidata, altrimenti quella del tag della FROM.
+      # riga di version_command nella candidata (piattaforma del runner), altrimenti
+      # quella del tag della FROM.
       - name: Resolve tag
         id: tag
         shell: bash
@@ -128,12 +131,16 @@ jobs:
           INPUT_VERSION: ${{ inputs.upstream_version }}
           VERSION_COMMAND: ${{ inputs.version_command }}
           FROM_VERSION: ${{ steps.meta.outputs.from_version }}
-          CANDIDATE: base-candidate:${{ github.run_id }}
+          CANDIDATE: ${{ env.IMAGE_REPO }}@${{ steps.candidate.outputs.digest }}
         run: |
           set -euo pipefail
           version=$FROM_VERSION
           if [ -n "$VERSION_COMMAND" ]; then
-            out=$(docker run --rm --entrypoint sh "$CANDIDATE" -c "$VERSION_COMMAND")
+            case "$(uname -m)" in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+            runnable=$(oras manifest fetch "$CANDIDATE" \
+              | jq -r --arg a "$arch" --arg self "${CANDIDATE#*@}" 'if .manifests then ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a)][0].digest // empty) else $self end')
+            [ -n "$runnable" ] || { echo "::error::version_command richiede un manifest linux/$arch (architettura del runner) tra le platforms pubblicate"; exit 1; }
+            out=$(docker run --rm --entrypoint sh "${CANDIDATE%@*}@$runnable" -c "$VERSION_COMMAND")
             version=$(printf '%s\n' "$out" | head -n 1 | tr -d '\r' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
           fi
           printf '%s' "$version" | grep -qE '^[0-9]+(\.[0-9]+)*$' \
@@ -143,8 +150,9 @@ jobs:
           fi
           echo "tag=${BASE}-${version}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
-      # Impronta = digest upstream + file della cartella + pacchetti installati nella
-      # candidata (apk o dpkg). Uguale a quella dell'ultimo tag = immagine invariata.
+      # Impronta = digest upstream + file della cartella + pacchetti apk/deb di ogni
+      # piattaforma pubblicata, letti dalla SBOM del registry (niente container eseguito:
+      # il runner e' arm64). Uguale a quella dell'ultimo tag = immagine invariata.
       - name: Decide whether to publish
         id: decide
         shell: bash
@@ -152,12 +160,20 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           BASE_DIGEST: ${{ steps.meta.outputs.base_digest }}
           CONTEXT_HASH: ${{ steps.meta.outputs.context_hash }}
-          CANDIDATE: base-candidate:${{ github.run_id }}
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
         run: |
           set -euo pipefail
-          list_packages='if command -v apk >/dev/null 2>&1; then apk list -I; else dpkg-query -W -f="\${db:Status-Status} \${Package}=\${Version}\n" | sed -n "s/^installed //p"; fi | LC_ALL=C sort'
-          packages=$(docker run --rm --entrypoint sh "$CANDIDATE" -c "$list_packages")
-          fingerprint=$(printf '%s\n%s\n%s\n' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
+          targets=$(oras manifest fetch "$IMAGE_REPO@$CANDIDATE_DIGEST" \
+            | jq -r --arg d "$CANDIDATE_DIGEST" 'if .manifests then (.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)-\(.platform.architecture)\(if .platform.variant then "-" + .platform.variant else "" end) \(.digest)") else "image \($d)" end' | sort)
+          packages=""
+          while read -r name digest; do
+            trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --no-progress --format cyclonedx \
+              --output "$RUNNER_TEMP/pkgs-$name.cdx.json" "$IMAGE_REPO@$digest"
+            list=$(jq -r '.components[]? | select((.purl // "") | test("^pkg:(apk|deb)/")) | "\(.name)=\(.version)"' "$RUNNER_TEMP/pkgs-$name.cdx.json" | LC_ALL=C sort -u)
+            [ -n "$list" ] || { echo "::error::nessun pacchetto apk/deb trovato nella SBOM di $name"; exit 1; }
+            packages+=$(printf '%s\n' "$list" | sed "s|^|$name |")$'\n'
+          done <<<"$targets"
+          fingerprint=$(printf '%s\n%s\n%s' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
 
           last=$(oras repo tags "$IMAGE_REPO" \
@@ -185,29 +201,41 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
-      # Gate prima del push: i tag sono immutabili, una base con una CRITICAL
-      # sistemabile non deve uscire.
-      - name: Trivy gate
+      # La label dell'impronta si conosce solo dopo il push della candidata: la
+      # versione finale e' la candidata + LABEL (solo metadati, niente RUN, stessi
+      # layer). Resta senza tag finche' gate e SBOM non passano.
+      - name: Prepare final build
         if: steps.decide.outputs.publish == 'true'
-        run: >-
-          trivy image --image-src docker --severity CRITICAL --ignore-unfixed
-          --exit-code 1 --no-progress base-candidate:${{ github.run_id }}
+        shell: bash
+        env:
+          CANDIDATE_DIGEST: ${{ steps.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # ONBUILD della candidata verrebbe ereditato dalla FROM finale e rieseguito
+          manifests=$(oras manifest fetch "$IMAGE_REPO@$CANDIDATE_DIGEST" \
+            | jq -r --arg d "$CANDIDATE_DIGEST" 'if .manifests then .manifests[] | select(.platform.os != "unknown") | .digest else $d end')
+          for m in $manifests; do
+            config=$(oras manifest fetch "$IMAGE_REPO@$m" | jq -r '.config.digest')
+            onbuild=$(oras blob fetch "$IMAGE_REPO@$config" --output - | jq -r '(.config.OnBuild // []) | join("; ")')
+            [ -z "$onbuild" ] || { echo "::error::la candidata ($m) ha ONBUILD ($onbuild): non supportato dal passo finale"; exit 1; }
+          done
+          mkdir -p "$RUNNER_TEMP/final"
+          printf 'ARG CANDIDATE\nFROM ${CANDIDATE}\n' > "$RUNNER_TEMP/final/Dockerfile"
 
-      - name: Build and push
-        id: push
+      - name: Push final image
+        id: final
         if: steps.decide.outputs.publish == 'true'
         uses: docker/build-push-action@v7.1.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
-          file: ./${{ inputs.base }}/Dockerfile
-          context: ${{ inputs.base }}
-          push: true
-          no-cache: true
+          file: ${{ runner.temp }}/final/Dockerfile
+          context: ${{ runner.temp }}/final
           pull: true
           provenance: false
           platforms: ${{ inputs.platforms }}
-          tags: ${{ env.IMAGE_REPO }}:${{ steps.tag.outputs.tag }}
+          build-args: CANDIDATE=${{ env.IMAGE_REPO }}@${{ steps.candidate.outputs.digest }}
+          outputs: type=image,name=${{ env.IMAGE_REPO }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -215,21 +243,102 @@ jobs:
             org.opencontainers.image.base.digest=${{ steps.meta.outputs.base_digest }}
             io.awms.base-image.fingerprint=${{ steps.decide.outputs.fingerprint }}
 
-      # Un SBOM per ogni manifest di piattaforma, allegato come referrer OCI.
+      - name: List final platforms
+        if: steps.decide.outputs.publish == 'true'
+        shell: bash
+        env:
+          DIGEST: ${{ steps.final.outputs.digest }}
+        run: |
+          set -euo pipefail
+          oras manifest fetch "$IMAGE_REPO@$DIGEST" \
+            | jq -r --arg d "$DIGEST" 'if .manifests then (.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)-\(.platform.architecture)\(if .platform.variant then "-" + .platform.variant else "" end) \(.digest)") else "image \($d)" end' \
+            | sort > "$RUNNER_TEMP/platforms.txt"
+
+      # Report HIGH+CRITICAL (JSON e tabella) di ogni piattaforma: informativo, non blocca.
+      - name: Trivy report
+        if: steps.decide.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trivy-report"
+          while read -r name digest; do
+            trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --no-progress --severity HIGH,CRITICAL \
+              --format json --output "$RUNNER_TEMP/trivy-report/$name.json" "$IMAGE_REPO@$digest"
+            trivy convert --cache-dir "$RUNNER_TEMP/trivy" --format table --severity HIGH,CRITICAL \
+              --output "$RUNNER_TEMP/trivy-report/$name.txt" "$RUNNER_TEMP/trivy-report/$name.json"
+            jq -r --arg n "$name" '[.Results[]?.Vulnerabilities[]?.Severity] | "Trivy \($n): CRITICAL \(map(select(. == "CRITICAL")) | length), HIGH \(map(select(. == "HIGH")) | length)"' \
+              "$RUNNER_TEMP/trivy-report/$name.json" >> "$GITHUB_STEP_SUMMARY"
+          done < "$RUNNER_TEMP/platforms.txt"
+
+      # Gate: una base con una CRITICAL sistemabile non prende il tag.
+      - name: Trivy gate
+        if: steps.decide.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r name digest; do
+            trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --severity CRITICAL --ignore-unfixed \
+              --exit-code 1 --no-progress "$IMAGE_REPO@$digest"
+          done < "$RUNNER_TEMP/platforms.txt"
+
+      - name: Upload Trivy report
+        if: always() && steps.decide.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: trivy-report-${{ inputs.base }}
+          path: ${{ runner.temp }}/trivy-report
+          if-no-files-found: ignore
+
+      # Una SBOM per ogni manifest di piattaforma e, se l'immagine e' un index, una
+      # unione allegata all'index: `oras discover <repo>:<tag>` la trova.
       - name: SBOM CycloneDX attach
         if: steps.decide.outputs.publish == 'true'
         shell: bash
         env:
+          DIGEST: ${{ steps.final.outputs.digest }}
           TAG: ${{ steps.tag.outputs.tag }}
-          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          manifest=$(oras manifest fetch "$IMAGE_REPO@$DIGEST")
-          jq -r --arg d "$DIGEST" 'if .manifests then (.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)-\(.platform.architecture) \(.digest)") else "image \($d)" end' <<<"$manifest" \
-            | while read -r name digest; do
-                trivy image --image-src remote --no-progress --format cyclonedx \
-                  --output "sbom-$name.cdx.json" "$IMAGE_REPO@$digest"
-                oras attach --artifact-type application/vnd.cyclonedx+json \
-                  "$IMAGE_REPO@$digest" "sbom-$name.cdx.json:application/vnd.cyclonedx+json"
-              done
+          mkdir -p "$RUNNER_TEMP/sbom"
+          cd "$RUNNER_TEMP/sbom"
+          while read -r name digest; do
+            trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --no-progress --format cyclonedx \
+              --output "sbom-$name.cdx.json" "$IMAGE_REPO@$digest"
+            oras attach --artifact-type application/vnd.cyclonedx+json \
+              "$IMAGE_REPO@$digest" "sbom-$name.cdx.json:application/vnd.cyclonedx+json"
+          done < "$RUNNER_TEMP/platforms.txt"
+
+          [ "$(cut -d' ' -f1 "$RUNNER_TEMP/platforms.txt" | head -n 1)" != image ] || exit 0
+          jq -s --arg name "$IMAGE_REPO" --arg digest "$DIGEST" --arg serial "urn:uuid:$(cat /proc/sys/kernel/random/uuid)" '
+            . as $all
+            | .[0]
+            | .serialNumber = $serial
+            | .metadata.component = {"bom-ref": "index", type: "container", name: $name, version: $digest}
+            | .components = ([$all[].metadata.component] + [$all[].components[]?] | unique_by(."bom-ref"))
+            | .dependencies = ([{ref: "index", dependsOn: [$all[].metadata.component["bom-ref"]]}]
+                + ([$all[].dependencies[]?] | group_by(.ref) | map({ref: .[0].ref, dependsOn: ([.[].dependsOn[]?] | unique)})))
+          ' sbom-*.cdx.json > sbom-index.cdx.json
+          oras attach --artifact-type application/vnd.cyclonedx+json \
+            "$IMAGE_REPO@$DIGEST" "sbom-index.cdx.json:application/vnd.cyclonedx+json"
+
+      # Il tag e' l'ultimo atto: se un passo sopra fallisce, l'immagine resta senza tag.
+      - name: Tag final image
+        if: steps.decide.outputs.publish == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          DIGEST: ${{ steps.final.outputs.digest }}
+        run: |
+          set -euo pipefail
+          oras tag "$IMAGE_REPO@$DIGEST" "$TAG"
           echo "Pubblicato \`$IMAGE_REPO:$TAG\` (\`$DIGEST\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set outputs
+        id: outcome
+        shell: bash
+        env:
+          PUBLISH: ${{ steps.decide.outputs.publish }}
+          DIGEST: ${{ steps.final.outputs.digest }}
+        run: |
+          echo "published=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
