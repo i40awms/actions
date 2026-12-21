@@ -121,9 +121,10 @@ jobs:
           platforms: ${{ inputs.platforms }}
           outputs: type=image,name=${{ env.IMAGE_REPO }},push-by-digest=true,name-canonical=true,push=true
 
-      # Il tag e' <base>-<versione upstream>-<YYYYMMDD UTC>. La versione e' la prima
-      # riga di version_command nella candidata (piattaforma del runner), altrimenti
-      # quella del tag della FROM.
+      # Il tag e' <base>-<versione upstream>-<YYYYMMDDHHMM UTC> (fino a FF-1908 solo
+      # <YYYYMMDD>: i tag vecchi restano e si confrontano come numeri). La versione e'
+      # la prima riga di version_command nella candidata (piattaforma del runner),
+      # altrimenti quella del tag della FROM.
       - name: Resolve tag
         id: tag
         shell: bash
@@ -148,7 +149,7 @@ jobs:
           if [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "$version" ]; then
             echo "::error::upstream_version=$INPUT_VERSION ma la versione dell'immagine e' $version"; exit 1
           fi
-          echo "tag=${BASE}-${version}-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+          echo "tag=${BASE}-${version}-$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
 
       # Impronta = digest upstream + file della cartella + pacchetti apk/deb di ogni
       # piattaforma pubblicata, letti dalla SBOM del registry (niente container eseguito:
@@ -176,9 +177,15 @@ jobs:
           fingerprint=$(printf '%s\n%s\n%s' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
           echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
 
-          last=$(oras repo tags "$IMAGE_REPO" \
-            | awk -v b="$BASE" 'index($0, b "-") == 1 && substr($0, length(b) + 2) ~ /^[0-9][0-9.]*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]$/ { n = split($0, a, "-"); print a[n], $0 }' \
-            | sort | tail -1 | cut -d' ' -f2)
+          # Ultimo tag della base: data YYYYMMDD (tag fino a FF-1908) o YYYYMMDDHHMM. Le date a 8
+          # cifre diventano YYYYMMDD0000 e l'ordine e' numerico: il sort testuale su lunghezze
+          # diverse sbaglierebbe. Stessa logica di scripts/upgradable-packages.sh di base-images.
+          tags=$(oras repo tags "$IMAGE_REPO")
+          last=$(awk -v b="$BASE" 'index($0, b "-") == 1 {
+              n = split(substr($0, length(b) + 2), a, "-"); d = a[n]
+              if (n == 2 && a[1] ~ /^[0-9][0-9.]*$/ && d ~ /^[0-9]+$/ && (length(d) == 8 || length(d) == 12))
+                print (length(d) == 8 ? d "0000" : d), $0
+            }' <<<"$tags" | sort -n | tail -1 | cut -d' ' -f2)
 
           previous=""
           if [ -n "$last" ]; then
@@ -193,8 +200,8 @@ jobs:
           if [ -n "$previous" ] && [ "$previous" = "$fingerprint" ]; then
             echo "::notice title=Base invariata::$last ha gia' lo stesso contenuto, nessun tag nuovo"
             echo "publish=false" >> "$GITHUB_OUTPUT"
-          elif [ "$last" = "$TAG" ]; then
-            echo "::error::$TAG e' gia' pubblicato (immutabile) con contenuto diverso: il tag nuovo si puo' pubblicare dal giorno dopo"
+          elif grep -qxF "$TAG" <<<"$tags"; then
+            echo "::error title=Tag gia' pubblicato::$TAG esiste gia' (tag immutabili, stesso minuto di un run precedente) e l'immagine e' cambiata: rilancia il run dal minuto successivo"
             exit 1
           else
             echo "::notice title=Base cambiata::pubblico $TAG (precedente: ${last:-nessuno})"
