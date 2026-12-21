@@ -1,25 +1,13 @@
 name: Automatic Rebase
+# No-op: il rebase automatico non serve più. Il workflow resta come workflow_call
+# con gli stessi (nessuni) inputs/secrets, così i chiamanti non si rompono.
 on:
   workflow_call:
 jobs:
   rebase:
-    name: Rebase
-    runs-on: ubuntu-latest
-    if: >-
-      github.event.issue.pull_request != '' &&
-      (
-        contains(github.event.comment.body, '/rebase') ||
-        contains(github.event.comment.body, '/autosquash')
-      )
+    name: Rebase (disabilitato)
+    runs-on: [self-hosted, linux, arm64, ligth]
+    if: ${{ false }}
     steps:
-      - name: Checkout the latest code
-        uses: actions/checkout@v6.0.2
-        with:
-          fetch-depth: 0 # otherwise, you will fail to push refs to dest repo
-
-      - name: Automatic Rebase
-        uses: cirrus-actions/rebase@1.8
-        with:
-          autosquash: ${{ contains(github.event.comment.body, '/autosquash') || contains(github.event.comment.body, '/rebase-autosquash') }}
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: No-op
+        run: echo "rebase.yml disabilitato (ADDEV-18465): nessuna azione"
