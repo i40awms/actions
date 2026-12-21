@@ -294,6 +294,18 @@ jobs:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v6.0.2
 
+      # Registry delle immagini citate dal Dockerfile (FF-1908), in modalita' report: avvisi e job summary, la build
+      # non si ferma. Allowlist: .github/allowed-registries.txt del repo chiamante se c'e', altrimenti il default dell'action.
+      - name: Registry allowlist (report)
+        continue-on-error: true
+        uses: i40awms/actions/.github/actions/registry-allowlist@develop
+        with:
+          mode: report
+          dockerfiles: ${{ inputs.dockerfile }}
+          build-args: |
+            IMG_REGISTRY=${{ secrets.IMG_REGISTRY }}
+            ${{ inputs.build-args }}
+
       - name: Create combined multi-platform image
         if: steps.probe.outputs.manifest_exists != 'true'
         run: |
