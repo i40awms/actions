@@ -73,6 +73,15 @@ jobs:
 
       - uses: actions/checkout@v6.0.2
 
+      # Registry delle immagini citate dal Dockerfile (FF-1908), in modalita' report: avvisi e job summary, la build
+      # non si ferma. Allowlist: .github/allowed-registries.txt del repo chiamante se c'e', altrimenti il default dell'action.
+      - name: Registry allowlist (report)
+        continue-on-error: true
+        uses: i40awms/actions/.github/actions/registry-allowlist@develop
+        with:
+          mode: report
+          dockerfiles: ./${{ inputs.base }}/Dockerfile
+
       - uses: oras-project/setup-oras@v2.0.4
         with:
           version: 1.4.0
