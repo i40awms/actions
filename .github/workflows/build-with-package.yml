@@ -242,6 +242,13 @@ jobs:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v6.0.2
 
+      # Etichette org.opencontainers.image.base.* dalla FROM finale: il rescan giornaliero (FF-1954) scarta i layer della base.
+      - name: Base labels
+        id: base
+        uses: i40awms/actions/.github/actions/base-labels@develop
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+
       - run: |
           REF_NAME=${REF_NAME##*/}
           echo "REF_NAME=$REF_NAME" >> $GITHUB_OUTPUT
@@ -330,6 +337,7 @@ jobs:
           labels: |
             branch=${{ steps.ref_name.outputs.REF_NAME }}
             sha=${{ github.sha }}
+            ${{ steps.base.outputs.labels }}
           tags: ${{ steps.probe.outputs.arm64_tags }}
           cache-from: |
             type=registry,ref=${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}-cache:${{ steps.ref_name.outputs.REF_NAME }}-arm64
@@ -360,6 +368,7 @@ jobs:
           labels: |
             branch=${{ steps.ref_name.outputs.REF_NAME }}
             sha=${{ github.sha }}
+            ${{ steps.base.outputs.labels }}
           tags: ${{ steps.probe.outputs.amd64_tags }}
           cache-from: |
             type=registry,ref=${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}-cache:${{ steps.ref_name.outputs.REF_NAME }}-amd64
@@ -402,6 +411,13 @@ jobs:
           done
           docker buildx imagetools create --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }} $tags
   
+      # SBOM CycloneDX allegata in ECR come referrer (FF-1954): se c'e' gia' non fa niente, se fallisce non blocca.
+      - name: SBOM
+        if: success()
+        uses: i40awms/actions/.github/actions/image-sbom@develop
+        with:
+          image: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
+
       - name: Log build to loki
         shell: bash
         run: |
