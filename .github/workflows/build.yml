@@ -49,6 +49,11 @@ on:
         description: "Override image tag"
         required: false
         type: string
+      version_file:
+        description: "File VERSION da cui prendere il tag (es. backend-http/VERSION): sostituisce image_tag e ne controlla il bump"
+        required: false
+        type: string
+        default: ""
       trigger_infra:
         description: "Trigger CD"
         required: false
@@ -238,13 +243,21 @@ jobs:
       # gia', quell'immagine e' per costruzione questo commit e la build di
       # quella arch si salta. Un errore della sonda (registry irraggiungibile)
       # vale "non esiste": si ricade nel comportamento di oggi.
+      # Tag da version_file: fuori da develop/main l'action fallisce se la cartella e' cambiata senza un VERSION nuovo.
+      - name: Image version
+        id: version
+        if: ${{ inputs.version_file != '' }}
+        uses: i40awms/actions/.github/actions/image-version@develop
+        with:
+          version_file: ${{ inputs.version_file }}
+
       - name: Probe pushed tags in registry
         id: probe
         shell: bash
         env:
           IMAGE: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}
           PRIMARY: ${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
-          ALIAS: ${{ inputs.image_tag || format('{0}-{1}-{2}', github.sha, github.run_id, github.run_attempt) }}
+          ALIAS: ${{ steps.version.outputs.version || inputs.image_tag || format('{0}-{1}-{2}', github.sha, github.run_id, github.run_attempt) }}
           PLATFORMS: ${{ steps.local_platforms.outputs.LOCAL_PLATFORMS }}
         run: |
           exists() { docker buildx imagetools inspect "$1" >/dev/null 2>&1; }
@@ -349,7 +362,7 @@ jobs:
         env:
           IMAGE: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}
           PRIMARY: ${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
-          ALIAS: ${{ inputs.image_tag || format('{0}-{1}-{2}', github.sha, github.run_id, github.run_attempt) }}
+          ALIAS: ${{ steps.version.outputs.version || inputs.image_tag || format('{0}-{1}-{2}', github.sha, github.run_id, github.run_attempt) }}
           PLATFORMS: ${{ steps.local_platforms.outputs.LOCAL_PLATFORMS }}
         run: |
           if [ "$ALIAS" = "$PRIMARY" ]; then
@@ -376,10 +389,10 @@ jobs:
           docker buildx imagetools create $IMAGETOOLS_COPY --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }} $tags
       
       - name: Tag and push combined image with custom tag
-        if: ${{ inputs.image_tag && steps.probe.outputs.alias_manifest_exists != 'true' }}
+        if: ${{ (steps.version.outputs.version || inputs.image_tag) && steps.probe.outputs.alias_manifest_exists != 'true' }}
         run: |
           docker buildx imagetools create $IMAGETOOLS_COPY \
-            --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ inputs.image_tag }} \
+            --tag ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.version.outputs.version || inputs.image_tag }} \
             ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
 
       - name: Log build to loki
