@@ -15,9 +15,15 @@ on:
         required: true
         type: string
       image_tag:
-        description: "Image tag"
-        required: true
+        description: "Image tag (oppure version_file)"
+        required: false
         type: string
+        default: ""
+      version_file:
+        description: "File VERSION da cui prendere il tag (es. backend-http/VERSION): sostituisce image_tag e ne controlla il bump"
+        required: false
+        type: string
+        default: ""
       in_memory:
         description: "Use in-memory docker"
         required: false
@@ -75,6 +81,23 @@ jobs:
         uses: docker/setup-qemu-action@v4.0.0
         if: ${{ inputs.update_qemu }}
 
+      # Tag da version_file: fuori da develop/main l'action fallisce se la cartella e' cambiata senza un VERSION nuovo.
+      - name: Image version
+        id: version
+        if: ${{ inputs.version_file != '' }}
+        uses: i40awms/actions/.github/actions/image-version@develop
+        with:
+          version_file: ${{ inputs.version_file }}
+
+      - name: Image tag
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.version || inputs.image_tag }}
+        run: |
+          [ -n "$TAG" ] || { echo "::error::serve image_tag oppure version_file"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
       # I tag dei repository ECR sono IMMUTABILI: ripushare un tag che c'e'
       # gia' fa fallire il push. Sondiamo esattamente il tag che lo step di
       # build qui sotto pusherebbe. Un errore della sonda vale "non esiste".
@@ -82,7 +105,7 @@ jobs:
         id: probe
         shell: bash
         env:
-          REF: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ inputs.image_tag }}
+          REF: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.tag.outputs.tag }}
         run: |
           if docker buildx imagetools inspect "$REF" >/dev/null 2>&1; then
             echo "::notice title=Build saltata::$REF e' gia' nel registry"
@@ -103,7 +126,7 @@ jobs:
           file: ./${{ inputs.subfolder }}/${{ inputs.dockerfile }}
           context: ${{ inputs.subfolder }}
           push: true
-          tags: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ inputs.image_tag }}
+          tags: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.tag.outputs.tag }}
           cache-from: type=registry,ref=${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}-cache:${{ inputs.cache_key }}
           cache-to: mode=max,image-manifest=true,oci-mediatypes=true,type=registry,ref=${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}-cache:${{ inputs.cache_key }}
           platforms: ${{ inputs.platforms }}
