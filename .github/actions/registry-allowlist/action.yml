@@ -1,0 +1,60 @@
+name: "Registry allowlist"
+description: "Verifica che ogni immagine esterna dei Dockerfile (FROM, COPY --from=<immagine>, RUN --mount=from=<immagine>, # syntax=<immagine>) venga da un registry/organizzazione in allowlist. Docker Hub diretto (immagini senza host o docker.io/...) passa solo con una voce esplicita. Allowlist da file nel repo consumatore o da input; senza nessuna delle due vale il default documentato nel README. Vedi README.md."
+inputs:
+  allowlist-file:
+    description: "File dell'allowlist nel repo in checkout (un pattern per riga, # commenti). Se manca e allowlist e' vuoto vale il default dell'action"
+    required: false
+    default: ".github/allowed-registries.txt"
+  allowlist:
+    description: "Voci di allowlist in linea (una per riga), sommate a quelle del file"
+    required: false
+    default: ""
+  mode:
+    description: "enforce = fallisce se c'e' almeno un'immagine fuori allowlist; report = solo annotazioni warning e job summary"
+    required: false
+    default: "enforce"
+  dockerfiles:
+    description: "Dockerfile da verificare, uno per riga (percorsi relativi a path). Vuoto = tutti i Dockerfile tracciati da git"
+    required: false
+    default: ""
+  build-args:
+    description: "KEY=VALUE per risolvere le variabili nelle FROM (es. FROM ${REGISTRY}/base), uno per riga. Le variabili non risolte danno un warning e non vengono verificate"
+    required: false
+    default: ""
+  ignore:
+    description: "Riferimenti da non verificare, uno per riga, senza tag (glob): build context passati con --build-context/additional_contexts (COPY --from=<nome>) e immagini costruite in locale (FROM awms/app:local -> awms/app)"
+    required: false
+    default: ""
+  path:
+    description: "Radice del repo in checkout"
+    required: false
+    default: "."
+outputs:
+  violations:
+    description: "Numero di riferimenti fuori allowlist"
+    value: ${{ steps.check.outputs.violations }}
+  unresolved:
+    description: "Numero di riferimenti con variabili non risolte (non verificati)"
+    value: ${{ steps.check.outputs.unresolved }}
+runs:
+  using: "composite"
+  steps:
+    - name: Registry allowlist
+      id: check
+      shell: bash
+      env:
+        ALLOWLIST_FILE: ${{ inputs.allowlist-file }}
+        ALLOWLIST: ${{ inputs.allowlist }}
+        MODE: ${{ inputs.mode }}
+        DOCKERFILES: ${{ inputs.dockerfiles }}
+        BUILD_ARGS: ${{ inputs.build-args }}
+        IGNORE: ${{ inputs.ignore }}
+        ROOT: ${{ inputs.path }}
+      run: |
+        set -euo pipefail
+        args=(--root "$ROOT" --mode "$MODE" --allowlist-file "$ALLOWLIST_FILE" --allowlist "$ALLOWLIST")
+        while IFS= read -r kv; do [ -n "${kv// /}" ] && args+=(--build-arg "$kv"); done <<< "$BUILD_ARGS"
+        while IFS= read -r i; do [ -n "${i// /}" ] && args+=(--ignore "$i"); done <<< "$IGNORE"
+        files=()
+        while IFS= read -r f; do [ -n "${f// /}" ] && files+=("$f"); done <<< "$DOCKERFILES"
+        python3 "${{ github.action_path }}/registry-allowlist.py" "${args[@]}" "${files[@]}"
