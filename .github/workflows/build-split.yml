@@ -324,6 +324,13 @@ jobs:
             echo "::warning title=Alias non aggiornato::$IMAGE:$ALIAS non e' stato spostato su $PRIMARY (repository con tag immutabili?): chi pulla :$ALIAS continuera' a prendere l'immagine precedente"
           fi
 
+      # SBOM CycloneDX allegata in ECR come referrer (FF-1954): se c'e' gia' non fa niente, se fallisce non blocca.
+      - name: SBOM
+        if: success()
+        uses: i40awms/actions/.github/actions/image-sbom@develop
+        with:
+          image: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}:${{ steps.ref_name.outputs.REF_NAME }}_${{ github.sha }}
+
       - name: Log build to loki
         shell: bash
         run: |
