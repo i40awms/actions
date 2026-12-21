@@ -139,6 +139,13 @@ jobs:
       # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
       - uses: actions/checkout@v6.0.2
 
+      # Etichette org.opencontainers.image.base.* dalla FROM finale: il rescan giornaliero (FF-1954) scarta i layer della base.
+      - name: Base labels
+        id: base
+        uses: i40awms/actions/.github/actions/base-labels@develop
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+
       - name: Build Docker image for ${{ inputs.platform }}
         if: steps.probe.outputs.image_exists != 'true'
         uses: docker/build-push-action@v7.1.0
@@ -156,6 +163,7 @@ jobs:
           labels: |
             branch=${{ steps.ref_name.outputs.REF_NAME }} 
             sha=${{ github.sha }}
+            ${{ steps.base.outputs.labels }}
           tags: ${{ steps.probe.outputs.tags }}
           cache-from: |
             type=registry,ref=${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}-cache:${{ steps.ref_name.outputs.REF_NAME }}-${{ inputs.platform }}
