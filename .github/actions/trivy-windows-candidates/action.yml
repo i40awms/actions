@@ -1,0 +1,33 @@
+name: "Trivy Windows candidates"
+description: "Segnala nel job summary le vulnerabilita' dei report Trivy JSON che dal testo sembrano riguardare solo Windows e non sono nella lista VEX (FF-1908). Non esclude e non sblocca niente: l'esclusione e' una PR sulla VEX di base-images (security/windows-only.openvex.json)."
+inputs:
+  reports:
+    description: "Report Trivy JSON: percorsi o glob separati da spazio o a capo (** ricorsivo). I file che non sono report Trivy vengono ignorati"
+    required: true
+  vex:
+    description: "Lista VEX OpenVEX: le vulnerabilita' gia' presenti (ID o alias) non vengono riproposte. Vuoto o file assente = nessuna"
+    required: false
+    default: ""
+outputs:
+  count:
+    description: "Numero di candidati segnalati"
+    value: ${{ steps.candidates.outputs.count }}
+runs:
+  using: "composite"
+  steps:
+    - name: Candidati solo Windows
+      id: candidates
+      shell: bash
+      env:
+        REPORTS: ${{ inputs.reports }}
+        VEX: ${{ inputs.vex }}
+      run: |
+        set -euo pipefail
+        shopt -s globstar nullglob
+        files=()
+        for p in $REPORTS; do files+=($p); done
+        export CANDIDATES_COUNT_FILE="$RUNNER_TEMP/windows-candidates.count"
+        bash "${{ github.action_path }}/windows-candidates.sh" "$VEX" "${files[@]}" >> "$GITHUB_STEP_SUMMARY"
+        n=$(cat "$CANDIDATES_COUNT_FILE")
+        echo "count=$n" >> "$GITHUB_OUTPUT"
+        [ "$n" = 0 ] || echo "::notice title=Possibili esclusioni solo Windows::$n vulnerabilita' da valutare per la VEX di base-images (dettagli nel job summary)"

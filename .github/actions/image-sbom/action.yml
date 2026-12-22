@@ -1,0 +1,24 @@
+name: "Image SBOM"
+description: "SBOM CycloneDX (Trivy, con il layer di ogni pacchetto) allegata in ECR come referrer OCI: una per manifest di piattaforma e, per un index, una unione allegata all'index (come base-images). Se l'immagine ha gia' una SBOM non fa niente. Non fa fallire la build: un'immagine senza SBOM la recupera il rescan giornaliero (FF-1954)."
+inputs:
+  image:
+    description: "Immagine pubblicata, con tag o digest (es. <registry>/<repo>:<tag>)"
+    required: true
+runs:
+  using: "composite"
+  steps:
+    - uses: aquasecurity/setup-trivy@v0.3.1
+      with:
+        version: v0.77.0
+        cache: true
+
+    - uses: oras-project/setup-oras@v2.0.4
+      with:
+        version: 1.4.0
+
+    - name: SBOM CycloneDX attach
+      shell: bash
+      continue-on-error: true
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: bash "${{ github.action_path }}/image-sbom.sh"

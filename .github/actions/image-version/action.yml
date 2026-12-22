@@ -1,0 +1,29 @@
+name: "Image version"
+description: "Tag di un'immagine dal suo file VERSION. Fuori da develop/main controlla che, se la cartella del file e' cambiata rispetto a develop, VERSION sia sopra develop e diverso da quello degli altri branch: i tag ECR sono immutabili e un tag gia' preso farebbe saltare il build senza errori."
+inputs:
+  version_file:
+    description: "Percorso del file VERSION nel repo (es. backend-http/VERSION); la cartella controllata e' quella del file"
+    required: true
+  base_branch:
+    description: "Branch di riferimento"
+    required: false
+    default: "develop"
+outputs:
+  version:
+    description: "Contenuto del file VERSION"
+    value: ${{ steps.version.outputs.version }}
+runs:
+  using: "composite"
+  steps:
+    - uses: actions/checkout@v6.0.2
+      with:
+        fetch-depth: 0
+
+    - name: VERSION
+      id: version
+      shell: bash
+      env:
+        VERSION_FILE: ${{ inputs.version_file }}
+        BASE_BRANCH: ${{ inputs.base_branch }}
+        BRANCH: ${{ github.head_ref || github.ref_name }}
+      run: bash "${{ github.action_path }}/image-version.sh"
