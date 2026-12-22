@@ -182,7 +182,7 @@ jobs:
           fi
           echo "tag=${BASE}-${version}-$(date -u +%Y%m%d%H%M)" >> "$GITHUB_OUTPUT"
 
-      # Impronta = digest upstream + file della cartella + pacchetti apk/deb di ogni
+      # Impronta = digest upstream + file della cartella + pacchetti apk/deb/rpm di ogni
       # piattaforma pubblicata, letti dalla SBOM del registry (niente container eseguito:
       # il runner e' arm64). Uguale a quella dell'ultimo tag = immagine invariata.
       - name: Decide whether to publish
@@ -201,8 +201,8 @@ jobs:
           while read -r name digest; do
             trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --no-progress --format cyclonedx \
               --output "$RUNNER_TEMP/pkgs-$name.cdx.json" "$IMAGE_REPO@$digest"
-            list=$(jq -r '.components[]? | select((.purl // "") | test("^pkg:(apk|deb)/")) | "\(.name)=\(.version)"' "$RUNNER_TEMP/pkgs-$name.cdx.json" | LC_ALL=C sort -u)
-            [ -n "$list" ] || { echo "::error::nessun pacchetto apk/deb trovato nella SBOM di $name"; exit 1; }
+            list=$(jq -r '.components[]? | select((.purl // "") | test("^pkg:(apk|deb|rpm)/")) | "\(.name)=\(.version)"' "$RUNNER_TEMP/pkgs-$name.cdx.json" | LC_ALL=C sort -u)
+            [ -n "$list" ] || { echo "::error::nessun pacchetto apk/deb/rpm trovato nella SBOM di $name"; exit 1; }
             packages+=$(printf '%s\n' "$list" | sed "s|^|$name |")$'\n'
           done <<<"$targets"
           fingerprint=$(printf '%s\n%s\n%s' "$BASE_DIGEST" "$CONTEXT_HASH" "$packages" | sha256sum | cut -d' ' -f1)
