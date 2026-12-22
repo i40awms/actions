@@ -36,6 +36,11 @@ on:
         required: false
         type: boolean
         default: false
+      vex:
+        description: "Lista OpenVEX nel repo chiamante (CVE non sfruttabili, es. solo Windows: FF-1908) usata da report e gate Trivy. Se il file non c'e' viene ignorata"
+        required: false
+        type: string
+        default: security/windows-only.openvex.json
     secrets:
       IMG_REGISTRY:
         required: true
@@ -89,6 +94,23 @@ jobs:
       - uses: aquasecurity/setup-trivy@v0.3.1
         with:
           version: v0.77.0
+
+      # FF-1908: le CVE della lista VEX (status not_affected, es. solo Windows: i container girano solo su Linux)
+      # non bloccano il gate e nei report risultano soppresse. Senza il file nel repo chiamante, niente VEX.
+      - name: Resolve VEX
+        id: vex
+        shell: bash
+        env:
+          VEX: ${{ inputs.vex }}
+        run: |
+          set -euo pipefail
+          if [ -n "$VEX" ] && [ -f "$VEX" ]; then
+            jq -e '.statements | type == "array"' "$VEX" >/dev/null || { echo "::error::$VEX non e' un documento OpenVEX valido"; exit 1; }
+            echo "file=$GITHUB_WORKSPACE/$VEX" >> "$GITHUB_OUTPUT"
+            echo "Lista VEX: \`$VEX\` ($(jq '.statements | length' "$VEX") CVE)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "file=" >> "$GITHUB_OUTPUT"
+          fi
 
       # La FROM deve essere pinnata a digest: e' l'input che rende ripetibile la build.
       - name: Resolve inputs
@@ -270,31 +292,49 @@ jobs:
             | jq -r --arg d "$DIGEST" 'if .manifests then (.manifests[] | select(.platform.os != "unknown") | "\(.platform.os)-\(.platform.architecture)\(if .platform.variant then "-" + .platform.variant else "" end) \(.digest)") else "image \($d)" end' \
             | sort > "$RUNNER_TEMP/platforms.txt"
 
-      # Report HIGH+CRITICAL (JSON e tabella) di ogni piattaforma: informativo, non blocca.
+      # Report HIGH+CRITICAL (JSON e tabella) di ogni piattaforma: informativo, non blocca. Le CVE della VEX
+      # restano nel JSON (ExperimentalModifiedFindings) e nella tabella come soppresse, fuori dai conteggi.
       - name: Trivy report
         if: steps.decide.outputs.publish == 'true'
         shell: bash
+        env:
+          VEX_FILE: ${{ steps.vex.outputs.file }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/trivy-report"
+          vex=(); [ -z "$VEX_FILE" ] || vex=(--vex "$VEX_FILE" --show-suppressed)
           while read -r name digest; do
             trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --no-progress --severity HIGH,CRITICAL \
-              --format json --output "$RUNNER_TEMP/trivy-report/$name.json" "$IMAGE_REPO@$digest"
-            trivy convert --cache-dir "$RUNNER_TEMP/trivy" --format table --severity HIGH,CRITICAL \
+              "${vex[@]}" --format json --output "$RUNNER_TEMP/trivy-report/$name.json" "$IMAGE_REPO@$digest"
+            trivy convert --cache-dir "$RUNNER_TEMP/trivy" --format table --severity HIGH,CRITICAL --show-suppressed \
               --output "$RUNNER_TEMP/trivy-report/$name.txt" "$RUNNER_TEMP/trivy-report/$name.json"
-            jq -r --arg n "$name" '[.Results[]?.Vulnerabilities[]?.Severity] | "Trivy \($n): CRITICAL \(map(select(. == "CRITICAL")) | length), HIGH \(map(select(. == "HIGH")) | length)"' \
+            jq -r --arg n "$name" '[.Results[]?.Vulnerabilities[]?.Severity] as $s
+              | [.Results[]?.ExperimentalModifiedFindings[]? | select(.Type == "vulnerability")] as $vex
+              | "Trivy \($n): CRITICAL \($s | map(select(. == "CRITICAL")) | length), HIGH \($s | map(select(. == "HIGH")) | length)\(if ($vex | length) > 0 then "; soppresse dalla VEX \($vex | map(.Finding.VulnerabilityID) | unique | join(", "))" else "" end)"' \
               "$RUNNER_TEMP/trivy-report/$name.json" >> "$GITHUB_STEP_SUMMARY"
           done < "$RUNNER_TEMP/platforms.txt"
 
-      # Gate: una base con una CRITICAL sistemabile non prende il tag.
+      # Vulnerabilita' che dal testo sembrano solo Windows e non sono nella VEX: solo segnalate nel summary.
+      - name: Possibili esclusioni solo Windows
+        if: steps.decide.outputs.publish == 'true'
+        continue-on-error: true
+        uses: i40awms/actions/.github/actions/trivy-windows-candidates@develop
+        with:
+          reports: ${{ runner.temp }}/trivy-report/*.json
+          vex: ${{ steps.vex.outputs.file }}
+
+      # Gate: una base con una CRITICAL sistemabile non prende il tag (le CVE della VEX non contano).
       - name: Trivy gate
         if: steps.decide.outputs.publish == 'true'
         shell: bash
+        env:
+          VEX_FILE: ${{ steps.vex.outputs.file }}
         run: |
           set -euo pipefail
+          vex=(); [ -z "$VEX_FILE" ] || vex=(--vex "$VEX_FILE" --show-suppressed)
           while read -r name digest; do
             trivy image --cache-dir "$RUNNER_TEMP/trivy" --image-src remote --severity CRITICAL --ignore-unfixed \
-              --exit-code 1 --no-progress "$IMAGE_REPO@$digest"
+              "${vex[@]}" --exit-code 1 --no-progress "$IMAGE_REPO@$digest"
           done < "$RUNNER_TEMP/platforms.txt"
 
       - name: Upload Trivy report
