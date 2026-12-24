@@ -57,6 +57,7 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   build:
@@ -73,10 +74,10 @@ jobs:
       IMAGE_REPO: ${{ secrets.IMG_REGISTRY }}/${{ inputs.image_name }}
     steps:
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4.0.0
+        uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
         if: ${{ inputs.update_qemu }}
 
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       # Registry delle immagini citate dal Dockerfile (FF-1908), in modalita' report: avvisi e job summary, la build
       # non si ferma. Allowlist: .github/allowed-registries.txt del repo chiamante se c'e', altrimenti il default dell'action.
@@ -87,11 +88,11 @@ jobs:
           mode: report
           dockerfiles: ./${{ inputs.base }}/Dockerfile
 
-      - uses: oras-project/setup-oras@v2.0.4
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
           version: 1.4.0
 
-      - uses: aquasecurity/setup-trivy@v0.3.1
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
         with:
           version: v0.77.0
 
@@ -135,12 +136,19 @@ jobs:
             echo "context_hash=$context_hash"
           } >> "$GITHUB_OUTPUT"
 
+      # Push su ECR col ruolo OIDC del repo chiamante (FF-2158). Senza ARN, id-token o ref nella trust: notice e ruolo macchina.
+      - name: ECR role
+        uses: i40awms/actions/.github/actions/ecr-role@develop
+        with:
+          role-arn: ${{ vars.ECR_PUSH_ROLE_ARN }}
+          registry: ${{ secrets.IMG_REGISTRY }}
+
       # Build fresca (niente cache: un layer `apk upgrade` in cache ripubblicherebbe
       # pacchetti vecchi sotto un tag nuovo), multiarch, pushata per digest SENZA tag:
       # i tag ECR sono immutabili e un manifest senza tag lo pota la lifecycle.
       - name: Build candidate
         id: candidate
-        uses: docker/build-push-action@v7.1.0
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
@@ -263,7 +271,7 @@ jobs:
       - name: Push final image
         id: final
         if: steps.decide.outputs.publish == 'true'
-        uses: docker/build-push-action@v7.1.0
+        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
         env:
           DOCKER_BUILD_RECORD_UPLOAD: "false"
         with:
@@ -339,7 +347,7 @@ jobs:
 
       - name: Upload Trivy report
         if: always() && steps.decide.outputs.publish == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-report-${{ inputs.base }}
           path: ${{ runner.temp }}/trivy-report
