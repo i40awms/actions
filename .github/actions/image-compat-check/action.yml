@@ -1,0 +1,153 @@
+name: "Image compat check"
+description: "Confronta un'immagine container vecchia e una nuova dopo un cambio di base o di runtime (es. node Alpine/musl -> Debian glibc, Node 22 -> 24): script sh, configurazione, moduli nativi, engines.node, API Node rimosse, eslint-plugin-n sul sorgente, smoke test opzionale. Report markdown come artifact e sintesi nel job summary; fallisce solo sui FAIL (i WARN non bloccano). Vedi README.md."
+inputs:
+  old-image:
+    description: "Immagine di riferimento (prima del cambio), con tag o digest"
+    required: true
+  new-image:
+    description: "Immagine da verificare (dopo il cambio), con tag o digest"
+    required: true
+  registry:
+    description: "Registry di base-images, per la FROM dell'immagine strumenti (tools/Dockerfile). Non serve con tools-image"
+    required: false
+    default: ""
+  name:
+    description: "Nome nel report e nell'artifact. Vuoto = nome del repository della nuova immagine"
+    required: false
+    default: ""
+  source-path:
+    description: "Sorgenti dell'applicazione (repo gia' in checkout): abilitano eslint-plugin-n e l'env dello smoke test generato da .env.example/compose. Vuoto = controllo 6 N/A"
+    required: false
+    default: ""
+  env-file:
+    description: "File KEY=VALUE per lo smoke test. Non viene copiato nel report. Vuoto = env generata dai sorgenti con valori dummy"
+    required: false
+    default: ""
+  exceptions:
+    description: "File JSON di eccezioni per i falsi positivi noti (formato nel README). Vuoto = nessuna eccezione"
+    required: false
+    default: ""
+  smoke:
+    description: "true = avvia vecchia e nuova senza rete e confronta avvio, deprecazioni e docker stop. Senza i servizi d'appoggio molte app escono subito: per questo e' disattivato di default"
+    required: false
+    default: "false"
+  smoke-seconds:
+    description: "Durata massima dello smoke test per immagine, in secondi"
+    required: false
+    default: "20"
+  platform:
+    description: "Piattaforma delle immagini da confrontare (linux/amd64 o linux/arm64). Vuoto = quella del runner; un'altra richiede QEMU sul runner"
+    required: false
+    default: ""
+  tools-image:
+    description: "Immagine strumenti gia' pronta (build di tools/Dockerfile per l'architettura del runner). Vuoto = build sul runner"
+    required: false
+    default: ""
+  artifact-name:
+    description: "Nome dell'artifact con il report. Vuoto = image-compat-check-<name>"
+    required: false
+    default: ""
+outputs:
+  result:
+    description: "ok (nessun FAIL, eventuali WARN) | fail | error (script non completato)"
+    value: ${{ steps.run.outputs.result }}
+  fail:
+    description: "Numero di controlli in FAIL"
+    value: ${{ steps.run.outputs.fail }}
+  warn:
+    description: "Numero di controlli in WARN"
+    value: ${{ steps.run.outputs.warn }}
+  report:
+    description: "Percorso del report markdown sul runner"
+    value: ${{ steps.run.outputs.report }}
+runs:
+  using: "composite"
+  steps:
+    - name: Image compat check
+      id: run
+      shell: bash
+      env:
+        OLD_IMAGE: ${{ inputs.old-image }}
+        NEW_IMAGE: ${{ inputs.new-image }}
+        IMAGE_COMPAT_REGISTRY: ${{ inputs.registry }}
+        IMAGE_COMPAT_TOOLS_IMAGE: ${{ inputs.tools-image }}
+        NAME: ${{ inputs.name }}
+        SOURCE_PATH: ${{ inputs.source-path }}
+        ENV_FILE: ${{ inputs.env-file }}
+        EXCEPTIONS: ${{ inputs.exceptions }}
+        SMOKE: ${{ inputs.smoke }}
+        SMOKE_SECONDS: ${{ inputs.smoke-seconds }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -uo pipefail
+        out="$RUNNER_TEMP/image-compat-check/report"; work="$RUNNER_TEMP/image-compat-check/work"
+        rm -rf "$out" "$work"; mkdir -p "$out" "$work"
+        name=${NAME:-$(basename "${NEW_IMAGE%%[:@]*}")}
+        args=(--old "$OLD_IMAGE" --new "$NEW_IMAGE" --name "$name" --out "$out" --work "$work" --smoke-seconds "$SMOKE_SECONDS")
+        [ -z "$SOURCE_PATH" ] || args+=(--repo "$SOURCE_PATH")
+        [ -z "$ENV_FILE" ] || args+=(--env-file "$ENV_FILE")
+        [ -z "$EXCEPTIONS" ] || args+=(--exceptions "$EXCEPTIONS")
+        [ -z "$PLATFORM" ] || args+=(--platform "$PLATFORM")
+        [ "$SMOKE" = true ] || args+=(--no-smoke)
+        bash "$GITHUB_ACTION_PATH/image-compat-check.sh" "${args[@]}"
+        code=$?
+        safe=$(tr -c 'A-Za-z0-9_.-' '-' <<<"$name" | sed 's/-*$//')
+        {
+          echo "dir=$out"
+          echo "safe=$safe"
+          echo "report=$out/$safe.md"
+          echo "code=$code"
+          if [ -f "$out/$safe.json" ]; then
+            echo "fail=$(jq -r .fail "$out/$safe.json")"
+            echo "warn=$(jq -r .warn "$out/$safe.json")"
+            [ "$code" -eq 0 ] && echo "result=ok" || echo "result=fail"
+          else
+            echo "result=error"
+          fi
+        } >> "$GITHUB_OUTPUT"
+        exit 0
+
+    - name: Job summary
+      if: always() && steps.run.outputs.dir != ''
+      shell: bash
+      env:
+        DIR: ${{ steps.run.outputs.dir }}
+        SAFE: ${{ steps.run.outputs.safe }}
+        RESULT: ${{ steps.run.outputs.result }}
+        ARTIFACT: ${{ inputs.artifact-name || format('image-compat-check-{0}', steps.run.outputs.safe) }}
+      run: |
+        set -uo pipefail
+        {
+          if [ -f "$DIR/$SAFE.summary.md" ]; then
+            cat "$DIR/$SAFE.summary.md"
+            # sezioni dei controlli in FAIL per intero: sono quelle che fermano il job
+            awk '/^## [0-9]\. .* — FAIL$/ {p = 1; print; next} /^## [0-9]\. |^---$/ {p = 0} p' "$DIR/$SAFE.md"
+            echo
+            echo "Report completo nell'artifact \`$ARTIFACT\`."
+          else
+            echo "### image-compat-check: errore"
+            echo "Lo script non ha prodotto il report (immagini o strumenti non disponibili, input non validi): vedi il log dello step."
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload report
+      if: always() && steps.run.outputs.dir != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact-name || format('image-compat-check-{0}', steps.run.outputs.safe) }}
+        path: ${{ steps.run.outputs.dir }}
+        if-no-files-found: ignore
+
+    - name: Result
+      shell: bash
+      env:
+        RESULT: ${{ steps.run.outputs.result }}
+        FAIL: ${{ steps.run.outputs.fail }}
+        WARN: ${{ steps.run.outputs.warn }}
+        CODE: ${{ steps.run.outputs.code }}
+      run: |
+        case "$RESULT" in
+          ok) echo "image-compat-check: nessun FAIL ($WARN WARN)" ;;
+          fail) echo "::error title=image-compat-check::$FAIL controlli in FAIL ($WARN WARN): vedi job summary e report"; exit 1 ;;
+          *) echo "::error title=image-compat-check::script non completato (exit $CODE)"; exit 1 ;;
+        esac

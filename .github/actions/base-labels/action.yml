@@ -1,0 +1,19 @@
+name: "Base labels"
+description: "Etichette OCI org.opencontainers.image.base.name/.base.digest dall'ultima FROM del Dockerfile (seguendo gli alias degli stage). Servono al rescan giornaliero di FF-1954 per scartare i finding nei layer della base: senza una FROM pinnata a digest non escono etichette e l'immagine si tiene tutti i finding."
+inputs:
+  dockerfile:
+    description: "Percorso del Dockerfile nel repo"
+    required: true
+outputs:
+  labels:
+    description: "Righe chiave=valore per il parametro labels di docker/build-push-action (vuoto se la base non e' pinnata a digest)"
+    value: ${{ steps.base.outputs.labels }}
+runs:
+  using: "composite"
+  steps:
+    - name: Base from Dockerfile
+      id: base
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+      run: bash "${{ github.action_path }}/base-labels.sh"
