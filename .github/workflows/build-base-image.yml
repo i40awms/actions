@@ -46,7 +46,7 @@ on:
         required: true
     outputs:
       tag:
-        description: "Tag calcolato (pubblicato solo se published = true)"
+        description: "Tag calcolato (pubblicato solo se published = true); vuoto nei run senza push"
         value: ${{ jobs.build.outputs.tag }}
       published:
         description: "true se e' stato pubblicato un tag nuovo"
@@ -62,7 +62,8 @@ permissions:
 jobs:
   build:
     concurrency:
-      group: base-image-${{ inputs.image_name }}-${{ inputs.base }}
+      # Fuori dai ref che pubblicano il gruppo e' del ref: un run senza push non fa annullare quello in attesa che pubblica.
+      group: base-image-${{ inputs.image_name }}-${{ inputs.base }}${{ !(github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/eco' || startsWith(github.ref, 'refs/heads/roadmap/') || startsWith(github.ref, 'refs/heads/sprint') || startsWith(github.ref, 'refs/heads/epic')) && format('-{0}', github.ref) || '' }}
       cancel-in-progress: false
     runs-on: [self-hosted, linux, "${{ inputs.platform || 'arm64' }}"]
     outputs:
@@ -136,8 +137,10 @@ jobs:
             echo "context_hash=$context_hash"
           } >> "$GITHUB_OUTPUT"
 
-      # Push su ECR col ruolo OIDC del repo chiamante (FF-2158). Senza ARN, id-token o ref nella trust: notice e ruolo macchina.
+      # Scrittura su ECR col ruolo OIDC del repo chiamante (FF-2158). Fuori dalla trust `publish` e' 'false': la candidata
+      # si costruisce senza push e i passi che leggono o scrivono il registry saltano. Si confronta con != 'false'.
       - name: ECR role
+        id: ecr
         uses: i40awms/actions/.github/actions/ecr-role@develop
         with:
           role-arn: ${{ vars.ECR_PUSH_ROLE_ARN }}
@@ -158,7 +161,7 @@ jobs:
           pull: true
           provenance: false
           platforms: ${{ inputs.platforms }}
-          outputs: type=image,name=${{ env.IMAGE_REPO }},push-by-digest=true,name-canonical=true,push=true
+          outputs: ${{ steps.ecr.outputs.publish == 'false' && 'type=cacheonly' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE_REPO) }}
 
       # Il tag e' <base>-<versione upstream>-<YYYYMMDDHHMM UTC> (fino a FF-1908 solo
       # <YYYYMMDD>: i tag vecchi restano e si confrontano come numeri). La versione e'
@@ -166,6 +169,7 @@ jobs:
       # altrimenti quella del tag della FROM.
       - name: Resolve tag
         id: tag
+        if: steps.ecr.outputs.publish != 'false'
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.upstream_version }}
@@ -195,6 +199,7 @@ jobs:
       # il runner e' arm64). Uguale a quella dell'ultimo tag = immagine invariata.
       - name: Decide whether to publish
         id: decide
+        if: steps.ecr.outputs.publish != 'false'
         shell: bash
         env:
           TAG: ${{ steps.tag.outputs.tag }}
@@ -401,7 +406,7 @@ jobs:
         id: outcome
         shell: bash
         env:
-          PUBLISH: ${{ steps.decide.outputs.publish }}
+          PUBLISH: ${{ steps.decide.outputs.publish || 'false' }}
           DIGEST: ${{ steps.final.outputs.digest }}
         run: |
           echo "published=$PUBLISH" >> "$GITHUB_OUTPUT"
